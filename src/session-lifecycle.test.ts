@@ -56,21 +56,75 @@ describe('owned session lifecycle', () => {
       cancel: async () => undefined, close: async () => undefined });
     try {
       for (let i = 0; i < 256; i++) await f.provider.handle(prompt('original-' + i));
-      expect(calls).toBe(256);
+      expect(calls).toBe(247);
       await Promise.all(Array.from({ length: 8 }, (_, i) => f.provider.handle(prompt('overflow-' + i))));
-      expect(calls).toBe(256);
-      expect(new Set(f.acks.map((ack) => ack.event_id)).size).toBe(256);
+      expect(calls).toBe(247);
+      expect(new Set(f.acks.map((ack) => ack.event_id)).size).toBe(247);
       expect(f.acks.some((ack) => ack.event_id.startsWith('overflow-'))).toBe(false);
       await f.provider.handle(prompt('original-0'));
-      expect(calls).toBe(256);
+      expect(calls).toBe(247);
       expect(f.warnings.some((warning) => warning.includes('acknowledgement backlog'))).toBe(true);
       loseAck = false;
       await f.provider.handle(prompt('overflow-0'));
-      expect(calls).toBe(257);
+      expect(calls).toBe(248);
       await f.provider.handle(prompt('original-1'));
-      expect(calls).toBe(257);
+      expect(calls).toBe(248);
       expect(f.acks.filter((ack) => ack.event_id === 'original-1').at(-1)?.state).toBe('accepted');
     } finally { await f.close(); }
+  });
+  test('ACK pressure reserves bounded admission for active answers and cancellation', async () => {
+    const f = await fixture();
+    const active = deferred<PromptResponse>(), started = deferred<void>();
+    const questions: QuestionOpen[] = [], answers: unknown[] = [];
+    let calls = 0, cancellations = 0;
+    const priorAck = f.core.ack;
+    f.core.ack = async (input) => { await priorAck(input); throw new Error('fixture ACK reply lost'); };
+    f.core.question = async (input) => { questions.push(input); return receipt(input.intent_id); };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: async () => { calls++; if (calls < 247) return { stopReason: 'end_turn' }; started.resolve(); return active.promise; },
+      cancel: async () => { cancellations++; active.resolve({ stopReason: 'cancelled' }); },
+      close: async () => undefined });
+    let foreground: Promise<void> | undefined;
+    const permissions: Promise<unknown>[] = [];
+    try {
+      for (let index = 0; index < 246; index++) await f.provider.handle(prompt('prior-' + index));
+      foreground = f.provider.handle(prompt('active'));
+      await started.promise;
+      await f.provider.handle(prompt('active'));
+      expect(calls).toBe(247);
+      expect(f.acks.some((ack) => ack.event_id === 'active')).toBe(false);
+      for (let index = 0; index < 8; index++) permissions.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'tool-' + index }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, index + 1, new AbortController().signal).then((answer) => { answers.push(answer); }));
+      await Bun.sleep(0);
+      expect(questions).toHaveLength(8);
+      for (let index = 0; index < 12; index++) {
+        await f.provider.handle({ method: 'question.answer', params: { event_id: 'invalid-' + index, session_key: 'session', generation: 'generation', request_id: questions[0]!.request_id, option_id: 'not-an-option' } });
+        await f.provider.handle({ method: 'session.cancel', params: { event_id: 'stale-' + index, session_key: 'session', generation: 'generation', request_id: 'old-turn' } });
+      }
+      for (let index = 0; index < 8; index++) {
+        const event = { method: 'question.answer' as const, params: { event_id: 'answer-' + index, session_key: 'session', generation: 'generation', request_id: questions[index]!.request_id, option_id: 'p0' } };
+        await Promise.all([f.provider.handle(event), f.provider.handle(event)]);
+        await f.provider.responseSent(index + 1);
+      }
+      await Bun.sleep(0);
+      expect(answers).toHaveLength(8);
+      expect(answers.every((answer) => JSON.stringify(answer) === JSON.stringify({ outcome: { outcome: 'selected', optionId: 'yes' } }))).toBe(true);
+      expect(f.acks.some((ack) => ack.event_id.startsWith('invalid-') || ack.event_id.startsWith('stale-'))).toBe(false);
+      expect(f.acks.some((ack) => ack.event_id.startsWith('answer-') && ack.state === 'rejected')).toBe(false);
+      const refused = await f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'one-too-many' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 9, new AbortController().signal);
+      expect(refused).toEqual({ outcome: { outcome: 'cancelled' } });
+      expect(questions).toHaveLength(8);
+      await f.provider.handle({ method: 'session.cancel', params: { event_id: 'cancel', session_key: 'session', generation: 'generation', request_id: 'active' } });
+      await foreground;
+      expect(cancellations).toBe(1);
+      expect(f.acks.find((ack) => ack.event_id === 'cancel')?.state).toBe('accepted');
+      expect(new Set(f.acks.map((ack) => ack.event_id)).size).toBe(256);
+      expect(calls).toBe(247);
+    } finally {
+      active.resolve({ stopReason: 'cancelled' });
+      if (foreground) await foreground;
+      await Promise.allSettled(permissions);
+      await f.close();
+    }
   });
   test('foreground remains owned until prior answer cleanup finishes', async () => {
     const f = await fixture();
@@ -153,6 +207,51 @@ describe('owned session lifecycle', () => {
     } finally {
       release.resolve(); first.resolve({ stopReason: 'cancelled' }); second.resolve({ stopReason: 'cancelled' });
       await Promise.allSettled([foreground, ...(permission ? [permission] : []), ...(cancellation ? [cancellation] : []), ...(replay ? [replay] : []), ...(next ? [next] : [])]);
+      await f.close();
+    }
+  });
+  test('late cancellation cannot escape foreground cleanup', async () => {
+    const f = await fixture();
+    const first = deferred<PromptResponse>(), second = deferred<PromptResponse>();
+    const started = deferred<void>(), ackHeld = deferred<void>(), ackRelease = deferred<void>();
+    const cancelHeld = deferred<void>(), cancelRelease = deferred<void>();
+    let calls = 0;
+    const targets: number[] = [];
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: () => { calls++; started.resolve(); return calls === 1 ? first.promise : second.promise; },
+      cancel: async () => { cancelHeld.resolve(); await cancelRelease.promise; targets.push(calls); },
+      close: async () => undefined });
+    const priorAck = f.core.ack;
+    f.core.ack = async (input) => {
+      if (input.event_id === 'answer' && input.state === 'uncertain') { ackHeld.resolve(); await ackRelease.promise; }
+      return priorAck(input);
+    };
+    const foreground = f.provider.handle(prompt('first'));
+    let cancellation: Promise<void> | undefined, next: Promise<void> | undefined;
+    try {
+      await started.promise;
+      const permission = f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'tool' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 1, new AbortController().signal);
+      const question = await f.opened.promise;
+      await f.provider.handle({ method: 'question.answer', params: { event_id: 'answer', session_key: 'session', generation: 'generation', request_id: question.request_id, option_id: 'p0' } });
+      await permission;
+      await f.provider.responseSent(1);
+      first.resolve({ stopReason: 'end_turn' });
+      await ackHeld.promise;
+      cancellation = f.provider.handle({ method: 'session.cancel', params: { event_id: 'late-cancel', session_key: 'session', generation: 'generation', request_id: question.request_id } });
+      await cancelHeld.promise;
+      ackRelease.resolve();
+      await Bun.sleep(0);
+      next = f.provider.handle(prompt('next'));
+      await Bun.sleep(0);
+      expect(calls).toBe(1);
+      expect(f.acks.find((ack) => ack.event_id === 'next')?.state).toBe('rejected');
+      cancelRelease.resolve();
+      await Promise.all([foreground, cancellation, next]);
+      expect(targets).toEqual([1]);
+      expect(f.acks.find((ack) => ack.event_id === 'late-cancel')?.state).toBe('uncertain');
+    } finally {
+      ackRelease.resolve(); cancelRelease.resolve(); first.resolve({ stopReason: 'cancelled' }); second.resolve({ stopReason: 'cancelled' });
+      await Promise.allSettled([foreground, ...(cancellation ? [cancellation] : []), ...(next ? [next] : [])]);
       await f.close();
     }
   });

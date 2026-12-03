@@ -44,6 +44,8 @@ type Turn = {
   cancellation?: { requestId: string; work: Promise<void> };
 };
 const EVENT_LIMIT = 256;
+const QUESTION_LIMIT = 8;
+const WORK_LIMIT = EVENT_LIMIT - QUESTION_LIMIT - 1;
 export type Observe = <T>(name: string, operation: () => Promise<T>) => Promise<T>;
 class AcknowledgementPending extends Error {
   constructor(readonly eventId: string, readonly original: unknown) {
@@ -57,6 +59,7 @@ export class ProviderSession implements AgentCallbacks {
   private readonly questions = new Map<string, PendingQuestion>();
   private readonly receipts = new ReceiptTracker();
   private readonly admittedEvents = new Set<string>();
+  private readonly inFlightEvents = new Set<string>();
   private readonly acknowledged = new Map<string, EventAck>();
   private acknowledgementRecovery?: Promise<void>;
   private admissionWarning = false;
@@ -118,7 +121,7 @@ export class ProviderSession implements AgentCallbacks {
   private pruneAcknowledgements(retain = EVENT_LIMIT): void {
     for (const [id, outcome] of this.acknowledged) {
       if (this.admittedEvents.size <= retain) break;
-      if (outcome.state === 'submitted' || this.deliveredAcknowledgements.get(id) !== outcome) continue;
+      if (this.inFlightEvents.has(id) || outcome.state === 'submitted' || this.deliveredAcknowledgements.get(id) !== outcome) continue;
       this.acknowledged.delete(id);
       this.deliveredAcknowledgements.delete(id);
       this.admittedEvents.delete(id);
@@ -142,14 +145,37 @@ export class ProviderSession implements AgentCallbacks {
     void work.then(clear, clear);
     return work;
   }
-  private async admitEvent(eventId: string): Promise<boolean> {
-    if (this.admittedEvents.has(eventId)) return true;
-    this.pruneAcknowledgements(EVENT_LIMIT - 1);
-    if (this.admittedEvents.size >= EVENT_LIMIT) {
-      await this.recoverAcknowledgement();
-      this.pruneAcknowledgements(EVENT_LIMIT - 1);
+  private cancellationTarget(requestId: string): Turn | undefined {
+    const turn = this.active;
+    if (!this.agent || !turn) return undefined;
+    const question = this.questions.get(requestId);
+    return question?.turnId === turn.requestId || turn.requestId === requestId ||
+      turn.cancellation?.requestId === requestId || this.answeredOrigins.get(requestId) === turn.requestId
+      ? turn : undefined;
+  }
+  private eventLimit(event: CoreEvent): number {
+    if (event.method === 'question.answer') {
+      const question = this.questions.get(event.params.request_id);
+      if (question?.turnId === this.active?.requestId && !this.active?.cancellation && question?.decode(event.params).ok)
+        return EVENT_LIMIT - this.questions.size; // Consume this answer's reservation; keep one for cancellation.
     }
-    if (this.admittedEvents.size >= EVENT_LIMIT) {
+    if (event.method === 'session.cancel') {
+      const turn = this.cancellationTarget(event.params.request_id);
+      if (turn && !turn.cancellation) return EVENT_LIMIT - this.questions.size;
+    }
+    return WORK_LIMIT;
+  }
+  private async admitEvent(event: CoreEvent): Promise<boolean> {
+    const eventId = event.params.event_id;
+    if (this.admittedEvents.has(eventId)) return true;
+    let limit = this.eventLimit(event);
+    this.pruneAcknowledgements(limit - 1);
+    if (this.admittedEvents.size >= limit) {
+      await this.recoverAcknowledgement();
+      limit = this.eventLimit(event);
+      this.pruneAcknowledgements(limit - 1);
+    }
+    if (this.admittedEvents.size >= limit) {
       if (!this.admissionWarning) this.warn('Core acknowledgement backlog is full; new events remain pending in tg-cli. See ' + this.skillUrl);
       this.admissionWarning = true;
       return false;
@@ -188,24 +214,33 @@ export class ProviderSession implements AgentCallbacks {
     // A native response may be queued in its writer before responseSent records
     // submitted. Redelivery during that gap must not replace its outcome.
     if (this.receipts.has(event.params.event_id)) return;
-    if (!await this.admitEvent(event.params.event_id)) return;
-    if (this.stopped) {
-      await this.ack(event.params.event_id, 'rejected', 'provider_stopped');
-      return;
-    }
-    switch (event.method) {
-      case 'session.prompt':
-        await this.prompt(event.params);
+    if (this.inFlightEvents.has(event.params.event_id)) return;
+    if (!await this.admitEvent(event)) return;
+    // Admission can await ACK recovery. Recheck after that yield before applying
+    // a stable-ID redelivery; this set is a subset of the bounded admission set.
+    if (this.inFlightEvents.has(event.params.event_id)) return;
+    this.inFlightEvents.add(event.params.event_id);
+    try {
+      if (this.stopped) {
+        await this.ack(event.params.event_id, 'rejected', 'provider_stopped');
         return;
-      case 'session.cancel':
-        await this.cancel(event.params);
-        return;
-      case 'question.answer':
-        await this.answer(event.params);
-        return;
-      case 'policy.feedback':
-        await this.flushFeedback(event.params);
-        return;
+      }
+      switch (event.method) {
+        case 'session.prompt':
+          await this.prompt(event.params);
+          return;
+        case 'session.cancel':
+          await this.cancel(event.params);
+          return;
+        case 'question.answer':
+          await this.answer(event.params);
+          return;
+        case 'policy.feedback':
+          await this.flushFeedback(event.params);
+          return;
+      }
+    } finally {
+      this.inFlightEvents.delete(event.params.event_id);
     }
   }
   private async prompt(event: SessionPrompt): Promise<void> {
@@ -248,9 +283,6 @@ export class ProviderSession implements AgentCallbacks {
       return result;
     } finally {
       try {
-        // A session-wide cancellation must finish writing before another turn
-        // may start, even if the native prompt already completed meanwhile.
-        await turn.cancellation?.work.catch(() => undefined);
         // Keep this foreground slot until every outcome and question is retired.
         for (const unresolved of this.receipts.finish())
           await this.ack(unresolved.eventId, unresolved.state, unresolved.reason).catch((error) => {
@@ -260,6 +292,9 @@ export class ProviderSession implements AgentCallbacks {
           if (question.turnId === turn.requestId) await this.retireQuestion(question, 'native_turn_ended');
         }
       } finally {
+        // Cancellation can start during asynchronous receipt/question cleanup.
+        // With none admitted, release synchronously so no late writer can escape.
+        if (turn.cancellation) await turn.cancellation.work.catch(() => undefined);
         for (const [id, origin] of this.answeredOrigins) {
           if (origin === turn.requestId) this.answeredOrigins.delete(id);
         }
@@ -300,16 +335,9 @@ export class ProviderSession implements AgentCallbacks {
     return work;
   }
   private async cancel(event: SessionCancel): Promise<void> {
-    const turn = this.active;
+    const turn = this.cancellationTarget(event.request_id);
     const question = this.questions.get(event.request_id);
-    if (
-      !this.agent ||
-      !turn ||
-      (!question &&
-        turn.requestId !== event.request_id &&
-        turn.cancellation?.requestId !== event.request_id &&
-        this.answeredOrigins.get(event.request_id) !== turn.requestId)
-    ) {
+    if (!this.agent || !turn) {
       await this.ack(event.event_id, 'rejected', 'native_request_not_active');
       return;
     }
@@ -340,6 +368,10 @@ export class ProviderSession implements AgentCallbacks {
     const pending = this.questions.get(event.request_id);
     if (!pending) {
       await this.ack(event.event_id, 'rejected', 'native_question_no_longer_pending');
+      return;
+    }
+    if (this.active?.cancellation) {
+      await this.ack(event.event_id, 'rejected', 'native_turn_cancelling');
       return;
     }
     const decoded = pending.decode(event);
@@ -465,7 +497,16 @@ export class ProviderSession implements AgentCallbacks {
     signal: AbortSignal
   ): Promise<NativeAnswer> {
     const turnId = this.active?.requestId;
-    if (!turnId || this.questions.size >= 8 || signal.aborted) return input.cancel();
+    if (!turnId || this.active?.cancellation || this.questions.size >= QUESTION_LIMIT || signal.aborted) return input.cancel();
+    // Every visible question reserves its future answer, in addition to the
+    // active turn's cancellation. Refuse before creating an unanswerable card.
+    const limit = EVENT_LIMIT - this.questions.size - 1;
+    this.pruneAcknowledgements(limit - 1);
+    if (this.admittedEvents.size >= limit) {
+      if (!this.admissionWarning) this.warn('Native question refused while core acknowledgements are unconfirmed; cancellation remains available. See ' + this.skillUrl);
+      this.admissionWarning = true;
+      return input.cancel();
+    }
     let cancelled = false;
     let resolveAnswer: (answer: NativeAnswer) => void = () => undefined;
     const response = new Promise<NativeAnswer>((resolve) => {

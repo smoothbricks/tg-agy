@@ -36,6 +36,10 @@ A question waits only after confirmed delivery or explicit retained retry. An un
 
 ## Bounds and failure
 
+The provider tracks at most 256 admitted events, including in-flight work and unconfirmed outcomes. Ordinary prompts, feedback and invalid or stale controls stop at 247 slots, preserving room for up to eight active question answers and one cancellation. Only a valid answer to an active question or an exact active cancellation may use that reserve.
+
+Each visible question reserves its future answer; when no such slot is available, the adapter returns native cancellation before creating a Telegram card. Previously unconfirmed outcomes are never evicted to make room. Duplicate in-flight event IDs share the original operation. Foreground ownership is released only after its admitted native cancellation has finished, including cancellations that arrive during asynchronous cleanup.
+
 Each owned session admits one foreground prompt. Pending native questions are bounded to eight; native answer correlations to 64; core RPC requests to 64; asynchronous core event handlers to 128. Core RPC deadlines reject unavailable operations. Discovery RPCs have a 1.5-second deadline each inside the native hook deadline. Closed transports reject new calls. Final text uses at most 32768 UTF-16 code units; an incomplete oversized final message is not submitted.
 
 The provider has no automatic reconnect that could create a second writer. A new run creates a new core generation and native session. Stale callbacks cannot target it.
