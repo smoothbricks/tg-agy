@@ -37,7 +37,12 @@ type PendingQuestion = {
   decode(answer: QuestionAnswer): Decision<{ response: NativeAnswer }>;
   cleanup(): void;
 };
-type Turn = { requestId: string; completion: Promise<PromptResponse>; text: TextState };
+type Turn = {
+  requestId: string;
+  completion: Promise<PromptResponse>;
+  text: TextState;
+  cancellation?: { requestId: string; work: Promise<void> };
+};
 const EVENT_LIMIT = 256;
 export type Observe = <T>(name: string, operation: () => Promise<T>) => Promise<T>;
 class AcknowledgementPending extends Error {
@@ -243,6 +248,9 @@ export class ProviderSession implements AgentCallbacks {
       return result;
     } finally {
       try {
+        // A session-wide cancellation must finish writing before another turn
+        // may start, even if the native prompt already completed meanwhile.
+        await turn.cancellation?.work.catch(() => undefined);
         // Keep this foreground slot until every outcome and question is retired.
         for (const unresolved of this.receipts.finish())
           await this.ack(unresolved.eventId, unresolved.state, unresolved.reason).catch((error) => {
@@ -299,14 +307,18 @@ export class ProviderSession implements AgentCallbacks {
       !turn ||
       (!question &&
         turn.requestId !== event.request_id &&
+        turn.cancellation?.requestId !== event.request_id &&
         this.answeredOrigins.get(event.request_id) !== turn.requestId)
     ) {
       await this.ack(event.event_id, 'rejected', 'native_request_not_active');
       return;
     }
-    if (question) await this.retireQuestion(question, 'native_question_cancelled_by_user');
-    await this.agent.cancel();
     try {
+      turn.cancellation ??= {
+        requestId: event.request_id,
+        work: this.cancelTurn(this.agent, question),
+      };
+      await turn.cancellation.work;
       const result = await turn.completion;
       await this.ack(
         event.event_id,
@@ -315,6 +327,13 @@ export class ProviderSession implements AgentCallbacks {
       );
     } catch {
       await this.ack(event.event_id, 'uncertain', 'native_cancellation_not_confirmed');
+    }
+  }
+  private async cancelTurn(agent: Agent, question?: PendingQuestion): Promise<void> {
+    try {
+      await agent.cancel();
+    } finally {
+      if (question) await this.retireQuestion(question, 'native_question_cancelled_by_user');
     }
   }
   private async answer(event: QuestionAnswer): Promise<void> {

@@ -106,6 +106,56 @@ describe('owned session lifecycle', () => {
       await f.close();
     }
   });
+  test.each(['core cleanup', 'native write'] as const)('question cancellation keeps its turn owned while %s is delayed', async (stage) => {
+    const f = await fixture();
+    const first = deferred<PromptResponse>(), second = deferred<PromptResponse>();
+    const started = deferred<void>(), held = deferred<void>(), release = deferred<void>();
+    const cancelTargets: number[] = [];
+    let calls = 0;
+    const priorCancel = f.core.cancelQuestion;
+    f.core.cancelQuestion = async (input) => {
+      await priorCancel(input);
+      if (stage === 'core cleanup') { held.resolve(); await release.promise; }
+    };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: () => { calls++; started.resolve(); return calls === 1 ? first.promise : second.promise; },
+      cancel: async () => {
+        if (stage === 'native write') { held.resolve(); await release.promise; }
+        cancelTargets.push(calls);
+      },
+      close: async () => undefined });
+    const foreground = f.provider.handle(prompt('cancel-origin'));
+    let permission: Promise<unknown> | undefined, cancellation: Promise<void> | undefined, replay: Promise<void> | undefined, next: Promise<void> | undefined;
+    try {
+      await started.promise;
+      permission = f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'tool' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 1, new AbortController().signal);
+      const question = await f.opened.promise;
+      const event = { method: 'session.cancel' as const, params: { event_id: 'cancel', session_key: 'session', generation: 'generation', request_id: question.request_id } };
+      cancellation = f.provider.handle(event);
+      await held.promise;
+      replay = f.provider.handle(event);
+      first.resolve({ stopReason: 'cancelled' });
+      await Bun.sleep(0);
+      next = f.provider.handle(prompt('during-cancel'));
+      await Bun.sleep(0);
+      expect(calls).toBe(1);
+      expect(f.acks.find((ack) => ack.event_id === 'during-cancel')?.state).toBe('rejected');
+      release.resolve();
+      await Promise.all([foreground, cancellation, replay, next, permission]);
+      expect(cancelTargets).toEqual([1]);
+      expect(f.acks.filter((ack) => ack.event_id === 'cancel').map((ack) => ack.state)).toEqual(['accepted']);
+      next = f.provider.handle(prompt('after-cancel'));
+      await Bun.sleep(0);
+      expect(calls).toBe(2);
+      second.resolve({ stopReason: 'end_turn' });
+      await next;
+      expect(cancelTargets).toEqual([1]);
+    } finally {
+      release.resolve(); first.resolve({ stopReason: 'cancelled' }); second.resolve({ stopReason: 'cancelled' });
+      await Promise.allSettled([foreground, ...(permission ? [permission] : []), ...(cancellation ? [cancellation] : []), ...(replay ? [replay] : []), ...(next ? [next] : [])]);
+      await f.close();
+    }
+  });
   test('a lost feedback ACK does not poison subsequent staging or its native receipt', async () => {
     const f = await fixture();
     let fail = true;
