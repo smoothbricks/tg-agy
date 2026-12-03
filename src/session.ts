@@ -268,15 +268,31 @@ export class ProviderSession implements AgentCallbacks {
     await this.turn(this.id('local', randomUUID()), text);
     await this.flushFeedback().catch((error) => this.warnAcknowledgement(error));
   }
+  private beginTurn(agent: Agent, requestId: string, text: string): Turn {
+    let resolveCompletion!: (result: PromptResponse) => void;
+    let rejectCompletion!: (error: unknown) => void;
+    const completion = new Promise<PromptResponse>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    const turn: Turn = { requestId, completion, text: emptyText(), phase: 'running' };
+    this.active = turn;
+    // Publish complete ownership before native callbacks, then start the prompt
+    // in this stack so an admitted cancellation cannot reach the writer first.
+    try {
+      void this.observe('native.prompt', () => agent.prompt(text)).then(resolveCompletion, rejectCompletion);
+    } catch (error) {
+      rejectCompletion(error);
+    }
+    return turn;
+  }
   private async turn(requestId: string, text: string): Promise<PromptResponse> {
     const agent = this.agent;
     if (!agent || this.active)
       throw new ProviderError('busy', 'The owned Agy session already has a foreground prompt');
-    const completion = Promise.resolve().then(() => this.observe('native.prompt', () => agent.prompt(text)));
-    const turn: Turn = { requestId, completion, text: emptyText(), phase: 'running' };
-    this.active = turn;
+    const turn = this.beginTurn(agent, requestId, text);
     try {
-      const result = await completion;
+      const result = await turn.completion;
       turn.phase = 'cleaning';
       if (this.sendFinalReport && result.stopReason === 'end_turn') {
         const text = finalText(turn.text);

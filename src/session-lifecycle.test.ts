@@ -126,6 +126,28 @@ describe('owned session lifecycle', () => {
       await f.close();
     }
   });
+  test('concurrent prompt and cancellation preserve native write order', async () => {
+    const f = await fixture();
+    const completion = deferred<PromptResponse>();
+    const calls: string[] = [];
+    let started = false;
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: () => { calls.push('prompt'); started = true; return completion.promise; },
+      cancel: async () => { calls.push('cancel'); if (started) completion.resolve({ stopReason: 'cancelled' }); },
+      close: async () => undefined });
+    const foreground = f.provider.handle(prompt('ordered'));
+    const cancellation = f.provider.handle({ method: 'session.cancel', params: { event_id: 'cancel', session_key: 'session', generation: 'generation', request_id: 'ordered' } });
+    try {
+      await Bun.sleep(0);
+      expect(calls).toEqual(['prompt', 'cancel']);
+      await Promise.all([foreground, cancellation]);
+      expect(f.acks.find((ack) => ack.event_id === 'cancel')?.state).toBe('accepted');
+    } finally {
+      completion.resolve({ stopReason: 'end_turn' });
+      await Promise.allSettled([foreground, cancellation]);
+      await f.close();
+    }
+  });
   test('foreground remains owned until prior answer cleanup finishes', async () => {
     const f = await fixture();
     const first = deferred<PromptResponse>(), second = deferred<PromptResponse>();

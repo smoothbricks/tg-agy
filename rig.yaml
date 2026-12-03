@@ -1,0 +1,4 @@
+version: 1
+task:
+  backend: github-issues
+  repo: smoothbricks/tg-agy
