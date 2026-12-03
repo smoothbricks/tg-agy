@@ -14,7 +14,7 @@ function deferred<T>() {
 function receipt(intent: string): Receipt {
   return { intent_id: intent, state: 'delivered', retry_retained: false, policy_version: 'outbound/v1', skill_url: 'https://example.test/reports' };
 }
-async function fixture() {
+async function fixture(sendFinalReport = false) {
   const acks: EventAck[] = [], cancelled: QuestionCancel[] = [];
   const opened = deferred<QuestionOpen>();
   const core: Core = {
@@ -30,7 +30,7 @@ async function fixture() {
   const mailbox = await FeedbackMailbox.create('generation', 'session');
   await mailbox.bind('native');
   const warnings: string[] = [];
-  const provider = new ProviderSession(core, 'session', 'generation', async (_name, work) => work(), mailbox, 'https://example.test/reports', false, (warning) => warnings.push(warning));
+  const provider = new ProviderSession(core, 'session', 'generation', async (_name, work) => work(), mailbox, 'https://example.test/reports', sendFinalReport, (warning) => warnings.push(warning));
   return { core, provider, mailbox, acks, cancelled, opened, warnings, close: async () => { await provider.stop(); await mailbox.close(); } };
 }
 function prompt(id: string) {
@@ -253,6 +253,98 @@ describe('owned session lifecycle', () => {
       ackRelease.resolve(); cancelRelease.resolve(); first.resolve({ stopReason: 'cancelled' }); second.resolve({ stopReason: 'cancelled' });
       await Promise.allSettled([foreground, ...(cancellation ? [cancellation] : []), ...(next ? [next] : [])]);
       await f.close();
+    }
+  });
+  test('native completion closes question admission before final-report delivery', async () => {
+    const f = await fixture(true);
+    const first = deferred<PromptResponse>(), started = deferred<void>();
+    const reportHeld = deferred<void>(), reportRelease = deferred<void>(), openRelease = deferred<void>();
+    let opened = 0, originalAnswer: unknown, lateAnswer: unknown;
+    f.core.question = async (input) => { opened++; await openRelease.promise; return receipt(input.intent_id); };
+    f.core.report = async (input) => { reportHeld.resolve(); await reportRelease.promise; return receipt(input.intent_id); };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(), prompt: () => { started.resolve(); return first.promise; }, cancel: async () => undefined, close: async () => undefined });
+    const foreground = f.provider.handle(prompt('finishing'));
+    const permissions: Promise<unknown>[] = [];
+    try {
+      await started.promise;
+      permissions.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'original' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 1, new AbortController().signal).then((answer) => { originalAnswer = answer; }));
+      await f.provider.update({ sessionId: 'native', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Completed.' } } });
+      first.resolve({ stopReason: 'end_turn' });
+      await reportHeld.promise;
+      permissions.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'late' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 2, new AbortController().signal).then((answer) => { lateAnswer = answer; }));
+      await Bun.sleep(0);
+      expect(opened).toBe(1);
+      expect(lateAnswer).toEqual({ outcome: { outcome: 'cancelled' } });
+      openRelease.resolve();
+      await Bun.sleep(0);
+      expect(originalAnswer).toEqual({ outcome: { outcome: 'cancelled' } });
+      expect(f.cancelled.map((question) => question.reason)).toContain('native_question_not_waiting');
+    } finally {
+      openRelease.resolve(); reportRelease.resolve(); first.resolve({ stopReason: 'cancelled' });
+      await foreground; await f.close(); await Promise.allSettled(permissions);
+    }
+  });
+  test('closing turn rejects new native questions during held retirement', async () => {
+    const f = await fixture();
+    const first = deferred<PromptResponse>(), started = deferred<void>();
+    const held = deferred<void>(), release = deferred<void>();
+    const questions: QuestionOpen[] = [];
+    let calls = 0, lateAnswer: unknown;
+    f.core.question = async (input) => { questions.push(input); return receipt(input.intent_id); };
+    f.core.cancelQuestion = async () => { held.resolve(); await release.promise; };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: async () => { calls++; started.resolve(); return calls === 1 ? first.promise : { stopReason: 'end_turn' }; },
+      cancel: async () => undefined, close: async () => undefined });
+    const foreground = f.provider.handle(prompt('closing'));
+    const permissions: Promise<unknown>[] = [];
+    try {
+      await started.promise;
+      permissions.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'original' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 1, new AbortController().signal));
+      await Bun.sleep(0);
+      first.resolve({ stopReason: 'end_turn' });
+      await held.promise;
+      permissions.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'late' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, 2, new AbortController().signal).then((answer) => { lateAnswer = answer; }));
+      await Bun.sleep(0);
+      expect(questions).toHaveLength(1);
+      expect(lateAnswer).toEqual({ outcome: { outcome: 'cancelled' } });
+      release.resolve();
+      await foreground;
+      await f.provider.handle(prompt('next-turn'));
+      expect(calls).toBe(2);
+    } finally {
+      release.resolve(); first.resolve({ stopReason: 'cancelled' });
+      await foreground; await f.close(); await Promise.allSettled(permissions);
+    }
+  });
+  test('closing turn rejects late answers while terminal ACK cleanup is held', async () => {
+    const f = await fixture();
+    const first = deferred<PromptResponse>(), started = deferred<void>();
+    const held = deferred<void>(), release = deferred<void>();
+    const questions: QuestionOpen[] = [];
+    let lateAnswer: unknown;
+    f.core.question = async (input) => { questions.push(input); return receipt(input.intent_id); };
+    const priorAck = f.core.ack;
+    f.core.ack = async (input) => { if (input.event_id === 'answered' && input.state === 'uncertain') { held.resolve(); await release.promise; } await priorAck(input); };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(), prompt: () => { started.resolve(); return first.promise; }, cancel: async () => undefined, close: async () => undefined });
+    const foreground = f.provider.handle(prompt('closing'));
+    const permissions: Promise<unknown>[] = [];
+    try {
+      await started.promise;
+      for (let index = 0; index < 2; index++) permissions.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'tool-' + index }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, index + 1, new AbortController().signal).then((answer) => { if (index === 1) lateAnswer = answer; }));
+      await Bun.sleep(0);
+      await f.provider.handle({ method: 'question.answer', params: { event_id: 'answered', session_key: 'session', generation: 'generation', request_id: questions[0]!.request_id, option_id: 'p0' } });
+      await f.provider.responseSent(1);
+      first.resolve({ stopReason: 'end_turn' });
+      await held.promise;
+      await f.provider.handle({ method: 'question.answer', params: { event_id: 'late-answer', session_key: 'session', generation: 'generation', request_id: questions[1]!.request_id, option_id: 'p0' } });
+      expect(f.acks.find((ack) => ack.event_id === 'late-answer')?.state).toBe('rejected');
+      expect(lateAnswer).toBeUndefined();
+      release.resolve();
+      await foreground;
+      expect(lateAnswer).toEqual({ outcome: { outcome: 'cancelled' } });
+    } finally {
+      release.resolve(); first.resolve({ stopReason: 'cancelled' });
+      await foreground; await f.close(); await Promise.allSettled(permissions);
     }
   });
   test('a lost feedback ACK does not poison subsequent staging or its native receipt', async () => {

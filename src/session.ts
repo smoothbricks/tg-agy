@@ -41,6 +41,7 @@ type Turn = {
   requestId: string;
   completion: Promise<PromptResponse>;
   text: TextState;
+  phase: 'running' | 'cleaning';
   cancellation?: { requestId: string; work: Promise<void> };
 };
 const EVENT_LIMIT = 256;
@@ -156,7 +157,7 @@ export class ProviderSession implements AgentCallbacks {
   private eventLimit(event: CoreEvent): number {
     if (event.method === 'question.answer') {
       const question = this.questions.get(event.params.request_id);
-      if (question?.turnId === this.active?.requestId && !this.active?.cancellation && question?.decode(event.params).ok)
+      if (this.active?.phase === 'running' && question?.turnId === this.active.requestId && !this.active.cancellation && question.decode(event.params).ok)
         return EVENT_LIMIT - this.questions.size; // Consume this answer's reservation; keep one for cancellation.
     }
     if (event.method === 'session.cancel') {
@@ -272,16 +273,18 @@ export class ProviderSession implements AgentCallbacks {
     if (!agent || this.active)
       throw new ProviderError('busy', 'The owned Agy session already has a foreground prompt');
     const completion = Promise.resolve().then(() => this.observe('native.prompt', () => agent.prompt(text)));
-    const turn: Turn = { requestId, completion, text: emptyText() };
+    const turn: Turn = { requestId, completion, text: emptyText(), phase: 'running' };
     this.active = turn;
     try {
       const result = await completion;
+      turn.phase = 'cleaning';
       if (this.sendFinalReport && result.stopReason === 'end_turn') {
         const text = finalText(turn.text);
         if (text) await this.submitFinal(requestId, text);
       }
       return result;
     } finally {
+      turn.phase = 'cleaning';
       try {
         // Keep this foreground slot until every outcome and question is retired.
         for (const unresolved of this.receipts.finish())
@@ -366,7 +369,7 @@ export class ProviderSession implements AgentCallbacks {
   }
   private async answer(event: QuestionAnswer): Promise<void> {
     const pending = this.questions.get(event.request_id);
-    if (!pending) {
+    if (!pending || pending.turnId !== this.active?.requestId || this.active?.phase !== 'running') {
       await this.ack(event.event_id, 'rejected', 'native_question_no_longer_pending');
       return;
     }
@@ -497,7 +500,7 @@ export class ProviderSession implements AgentCallbacks {
     signal: AbortSignal
   ): Promise<NativeAnswer> {
     const turnId = this.active?.requestId;
-    if (!turnId || this.active?.cancellation || this.questions.size >= QUESTION_LIMIT || signal.aborted) return input.cancel();
+    if (!turnId || this.active?.phase !== 'running' || this.active.cancellation || this.questions.size >= QUESTION_LIMIT || signal.aborted) return input.cancel();
     // Every visible question reserves its future answer, in addition to the
     // active turn's cancellation. Refuse before creating an unanswerable card.
     const limit = EVENT_LIMIT - this.questions.size - 1;
@@ -539,7 +542,8 @@ export class ProviderSession implements AgentCallbacks {
       }));
       const diagnostic = receiptDiagnostic('Question', receipt);
       if (diagnostic) this.warn(diagnostic);
-      if (cancelled || signal.aborted || this.stopped || !questionAdmitted(receipt)) {
+      if (cancelled || signal.aborted || this.stopped || this.active?.requestId !== pending.turnId ||
+        this.active.phase !== 'running' || !questionAdmitted(receipt)) {
         await this.retireQuestion(pending, 'native_question_not_waiting');
         return input.cancel();
       }
