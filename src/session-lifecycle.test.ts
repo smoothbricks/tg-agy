@@ -43,6 +43,49 @@ function feedback(id: string): PolicyFeedback {
     suggested_policy: { progress_interval_seconds: 120, allowed_kinds: ['report', 'problem'] }, requires_user_confirmation: true };
 }
 describe('owned session lifecycle', () => {
+  test.each(['turn', 'question'] as const)('%s cancellation resolves every permission and form owned by that turn', async (target) => {
+    const f = await fixture();
+    const first = deferred<PromptResponse>(), next = deferred<PromptResponse>(), started = deferred<void>();
+    const opened: QuestionOpen[] = [], responses: unknown[] = [];
+    let prompts = 0, cancellations = 0;
+    f.core.question = async (input) => { opened.push(input); return receipt(input.intent_id); };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: () => { prompts++; started.resolve(); return prompts === 1 ? first.promise : next.promise; },
+      cancel: async () => { cancellations++; }, close: async () => undefined });
+    const foreground = f.provider.handle(prompt('original'));
+    const waits: Promise<unknown>[] = [];
+    let cancellation: Promise<void> | undefined, later: Promise<void> | undefined;
+    try {
+      await started.promise;
+      for (let index = 0; index < 2; index++) waits.push(f.provider.permission({ sessionId: 'native', toolCall: { toolCallId: 'tool-' + index }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }] }, index + 1, new AbortController().signal).then((value) => { responses.push(value); }));
+      waits.push(f.provider.elicitation({ mode: 'form', sessionId: 'native', message: 'Choose a value', requestedSchema: { type: 'object', properties: { title: { type: 'string' } } } }, 3, new AbortController().signal).then((value) => { responses.push(value); }));
+      await Bun.sleep(0);
+      expect(opened).toHaveLength(3);
+      // A native turn may await all client requests before reporting cancellation.
+      void Promise.all(waits).then(() => first.resolve({ stopReason: 'cancelled' }));
+      const requestId = target === 'turn' ? 'original' : opened[0]!.request_id;
+      cancellation = f.provider.handle({ method: 'session.cancel', params: { event_id: 'cancel-all', session_key: 'session', generation: 'generation', request_id: requestId } });
+      await Bun.sleep(0);
+      expect(responses).toHaveLength(3);
+      expect(responses.filter((value) => JSON.stringify(value) === JSON.stringify({ outcome: { outcome: 'cancelled' } }))).toHaveLength(2);
+      expect(responses).toContainEqual({ action: 'cancel' });
+      await Promise.all([foreground, cancellation, ...waits]);
+      expect(cancellations).toBe(1);
+      expect(f.cancelled.map((input) => input.request_id).sort()).toEqual(opened.map((input) => input.request_id).sort());
+      expect(f.acks.find((ack) => ack.event_id === 'cancel-all')?.state).toBe('accepted');
+      later = f.provider.handle(prompt('later'));
+      await Bun.sleep(0);
+      await f.provider.handle({ method: 'session.cancel', params: { event_id: 'stale-cancel', session_key: 'session', generation: 'generation', request_id: requestId } });
+      expect(prompts).toBe(2);
+      expect(cancellations).toBe(1);
+      expect(f.acks.find((ack) => ack.event_id === 'stale-cancel')?.state).toBe('rejected');
+      expect(f.cancelled).toHaveLength(3);
+    } finally {
+      first.resolve({ stopReason: 'cancelled' }); next.resolve({ stopReason: 'cancelled' });
+      await f.close();
+      await Promise.allSettled([foreground, ...waits, ...(cancellation ? [cancellation] : []), ...(later ? [later] : [])]);
+    }
+  });
   test('unconfirmed outcomes bound new work and recover without repeating native prompts', async () => {
     const f = await fixture();
     let calls = 0, loseAck = true;
@@ -65,6 +108,10 @@ describe('owned session lifecycle', () => {
       expect(calls).toBe(247);
       expect(f.warnings.some((warning) => warning.includes('acknowledgement backlog'))).toBe(true);
       loseAck = false;
+      await f.provider.handle(prompt('overflow-0'));
+      expect(calls).toBe(247);
+      await Bun.sleep(0);
+      // The core redelivers the same pending ID after saved-outcome recovery.
       await f.provider.handle(prompt('overflow-0'));
       expect(calls).toBe(248);
       await f.provider.handle(prompt('original-1'));

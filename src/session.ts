@@ -23,6 +23,7 @@ import { compileForm, type Decision, type FormValue } from './forms.js';
 import { emptyText, finalText, reduceText, type TextState } from './decisions.js';
 import { ReceiptTracker } from './receipts.js';
 import { ProviderError } from './errors.js';
+import { EVENT_LIMIT, QUESTION_LIMIT, WORK_LIMIT } from './limits.js';
 import type { FeedbackMailbox } from './feedback.js';
 import { questionAdmitted, receiptDiagnostic, scopedId, transportDiagnostic } from './delivery.js';
 
@@ -44,9 +45,6 @@ type Turn = {
   phase: 'running' | 'cleaning';
   cancellation?: { requestId: string; work: Promise<void> };
 };
-const EVENT_LIMIT = 256;
-const QUESTION_LIMIT = 8;
-const WORK_LIMIT = EVENT_LIMIT - QUESTION_LIMIT - 1;
 export type Observe = <T>(name: string, operation: () => Promise<T>) => Promise<T>;
 class AcknowledgementPending extends Error {
   constructor(readonly eventId: string, readonly original: unknown) {
@@ -166,17 +164,15 @@ export class ProviderSession implements AgentCallbacks {
     }
     return WORK_LIMIT;
   }
-  private async admitEvent(event: CoreEvent): Promise<boolean> {
+  private admitEvent(event: CoreEvent): boolean {
     const eventId = event.params.event_id;
     if (this.admittedEvents.has(eventId)) return true;
-    let limit = this.eventLimit(event);
+    const limit = this.eventLimit(event);
     this.pruneAcknowledgements(limit - 1);
     if (this.admittedEvents.size >= limit) {
-      await this.recoverAcknowledgement();
-      limit = this.eventLimit(event);
-      this.pruneAcknowledgements(limit - 1);
-    }
-    if (this.admittedEvents.size >= limit) {
+      // Recovery has one shared promise. Refused work must not occupy transport
+      // handlers while it waits; the core redelivers its unchanged pending ID.
+      void this.recoverAcknowledgement();
       if (!this.admissionWarning) this.warn('Core acknowledgement backlog is full; new events remain pending in tg-cli. See ' + this.skillUrl);
       this.admissionWarning = true;
       return false;
@@ -216,10 +212,7 @@ export class ProviderSession implements AgentCallbacks {
     // submitted. Redelivery during that gap must not replace its outcome.
     if (this.receipts.has(event.params.event_id)) return;
     if (this.inFlightEvents.has(event.params.event_id)) return;
-    if (!await this.admitEvent(event)) return;
-    // Admission can await ACK recovery. Recheck after that yield before applying
-    // a stable-ID redelivery; this set is a subset of the bounded admission set.
-    if (this.inFlightEvents.has(event.params.event_id)) return;
+    if (!this.admitEvent(event)) return;
     this.inFlightEvents.add(event.params.event_id);
     try {
       if (this.stopped) {
@@ -355,15 +348,15 @@ export class ProviderSession implements AgentCallbacks {
   }
   private async cancel(event: SessionCancel): Promise<void> {
     const turn = this.cancellationTarget(event.request_id);
-    const question = this.questions.get(event.request_id);
     if (!this.agent || !turn) {
       await this.ack(event.event_id, 'rejected', 'native_request_not_active');
       return;
     }
     try {
+      turn.phase = 'cleaning';
       turn.cancellation ??= {
         requestId: event.request_id,
-        work: this.cancelTurn(this.agent, question),
+        work: this.cancelTurn(this.agent, turn.requestId),
       };
       await turn.cancellation.work;
       const result = await turn.completion;
@@ -376,11 +369,15 @@ export class ProviderSession implements AgentCallbacks {
       await this.ack(event.event_id, 'uncertain', 'native_cancellation_not_confirmed');
     }
   }
-  private async cancelTurn(agent: Agent, question?: PendingQuestion): Promise<void> {
+  private async cancelTurn(agent: Agent, turnId: string): Promise<void> {
     try {
       await agent.cancel();
     } finally {
-      if (question) await this.retireQuestion(question, 'native_question_cancelled_by_user');
+      // Cancelling any question cancels its turn. Resolve every native wait
+      // before awaiting core retirement, while preserving each exact identity.
+      await Promise.all([...this.questions.values()]
+        .filter((question) => question.turnId === turnId)
+        .map((question) => this.retireQuestion(question, 'native_question_cancelled_by_user')));
     }
   }
   private async answer(event: QuestionAnswer): Promise<void> {

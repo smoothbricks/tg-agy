@@ -3,6 +3,7 @@ import { Readable, Writable } from 'node:stream';
 import type { ReadableStreamDefaultReader, WritableStreamDefaultWriter } from 'node:stream/web';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ProviderError } from './errors.js';
+import { EVENT_LIMIT } from './limits.js';
 import {
   decodeAnswer,
   decodeCancel,
@@ -95,8 +96,9 @@ export class CoreBridge implements Core {
     if (this.handleResponse(value) || !('method' in value)) return;
     const event = decodeEvent(value.method, value.params);
     if (!event || this.dispatching.has(event.params.event_id)) return;
-    if (this.dispatching.size >= 128)
-      throw new ProviderError('event_limit', 'Core event admission bound exceeded');
+    // Excess events stay unacknowledged for core-owned stable-ID redelivery.
+    // Keep reading RPC receipts while the shared admission envelope is full.
+    if (this.dispatching.size >= EVENT_LIMIT) return;
     this.dispatching.add(event.params.event_id);
     // Awaiting the handler here would deadlock a handler awaiting a core RPC receipt.
     void this.onEvent(event)
