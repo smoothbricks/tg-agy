@@ -104,17 +104,20 @@ export class FeedbackMailbox {
     ) {
       throw new Error('Feedback does not belong to this owned session');
     }
-    const claimed = await readPrivate(join(this.directory, 'claimed.json'));
-    if (validateRecord(claimed) && claimed.eventId === feedback.event_id) return undefined;
-    const previous = await readPrivate(join(this.directory, 'pending.json'));
-    if (validateRecord(previous) && previous.eventId === feedback.event_id) return undefined;
-    await atomic(join(this.directory, 'pending.json'), {
-      ...this.binding,
-      eventId: feedback.event_id,
-      text: feedbackText(feedback),
+    return withClaimLock(this.directory, undefined, async () => {
+      const claimed = await readPrivate(join(this.directory, 'claimed.json'));
+      if (validateRecord(claimed) && claimed.eventId === feedback.event_id) return undefined;
+      const previous = await readPrivate(join(this.directory, 'pending.json'));
+      if (validateRecord(previous) && previous.eventId === feedback.event_id) return undefined;
+      await atomic(join(this.directory, 'pending.json'), {
+        ...this.binding,
+        eventId: feedback.event_id,
+        text: feedbackText(feedback),
+      });
+      return validateRecord(previous) ? previous.eventId : undefined;
     });
-    return validateRecord(previous) ? previous.eventId : undefined;
   }
+
   async receipt(): Promise<string | undefined> {
     const record = await readPrivate(join(this.directory, 'receipt.json'));
     const claimed = await readPrivate(join(this.directory, 'claimed.json'));
@@ -176,14 +179,23 @@ async function completeInvocation({ hook, binding, directory }: HookContext): Pr
     /* An existing receipt remains until the owning provider acknowledges it. */
   }
 }
-async function claimInvocation({ hook, binding, directory }: HookContext): Promise<object> {
+async function withClaimLock<T>(directory: string, busy: T, work: () => Promise<T>): Promise<T> {
   let lock;
   try {
     lock = await open(join(directory, 'claim.lock'), 'wx', 0o600);
-  } catch {
-    return {};
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return busy;
+    throw error;
   }
   try {
+    return await work();
+  } finally {
+    await lock.close();
+    await rm(join(directory, 'claim.lock'), { force: true });
+  }
+}
+async function claimInvocation({ hook, binding, directory }: HookContext): Promise<object> {
+  return withClaimLock(directory, {}, async () => {
     if (validateRecord(await readPrivate(join(directory, 'claimed.json')))) return {};
     try {
       await rename(join(directory, 'pending.json'), join(directory, 'claimed.json'));
@@ -192,17 +204,10 @@ async function claimInvocation({ hook, binding, directory }: HookContext): Promi
     }
     const pending = await readPrivate(join(directory, 'claimed.json'));
     if (!validateRecord(pending) || !sameBinding(pending, binding)) return {};
-    const claimed: Record = {
-      ...pending,
-      invocationNum: hook.invocationNum,
-      conversationId: hook.conversationId,
-    };
+    const claimed: Record = { ...pending, invocationNum: hook.invocationNum, conversationId: hook.conversationId };
     await atomic(join(directory, 'claimed.json'), claimed);
     return { injectSteps: [{ systemMessage: { systemMessage: claimed.text } }] };
-  } finally {
-    await lock.close();
-    await rm(join(directory, 'claim.lock'), { force: true });
-  }
+  });
 }
 /** Official hook contract. Context enters the next invocation; no model invocation is launched here. */
 export async function feedbackHook(input: string, env: NodeJS.ProcessEnv = process.env): Promise<object> {

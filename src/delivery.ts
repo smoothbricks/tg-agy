@@ -44,7 +44,7 @@ export function receiptDiagnostic(operation: DeliveryOperation, receipt: Receipt
   );
 }
 export function transportDiagnostic(
-  operation: DeliveryOperation | 'Question cancellation' | 'Answer acknowledgement',
+  operation: DeliveryOperation | 'Question cancellation' | 'Answer acknowledgement' | 'Core acknowledgement',
   intentId: string,
   error: unknown,
   skillUrl: string

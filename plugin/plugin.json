@@ -6,8 +6,8 @@
   "author": {
     "name": "Smoothbricks"
   },
-  "homepage": "https://github.com/smoothbricks/codebase/tree/main/packages/tg-agy",
-  "repository": "https://github.com/smoothbricks/codebase",
+  "homepage": "https://github.com/smoothbricks/tg-agy",
+  "repository": "https://github.com/smoothbricks/tg-agy",
   "license": "MIT",
   "keywords": [
     "telegram",

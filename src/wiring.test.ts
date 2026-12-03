@@ -142,7 +142,7 @@ describe('public provider wiring', () => {
       }
     });
   });
-  test('official ACP form reaches one core form and one native submission; replay never writes twice', async () => {
+  test.each([false, true])('official ACP form stays usable after a lost answer ACK: %s', async (lostAck) => {
     await withOwnerTrace(async (observe) => {
       const a = new TransformStream<AnyMessage, AnyMessage>();
       const b = new TransformStream<AnyMessage, AnyMessage>();
@@ -177,7 +177,13 @@ describe('public provider wiring', () => {
         return { stopReason: 'end_turn' };
       });
       const serverConnection = server.connect({ readable: b.readable, writable: a.writable });
-      const core = new RecordingCore();
+      let refused = false;
+      const core = new RecordingCore({ ack: async (input) => {
+        if (lostAck && input.state === 'submitted' && !refused) {
+          refused = true;
+          throw new Error('fixture submitted ACK lost');
+        }
+      } });
       const mailbox = await FeedbackMailbox.create('generation', 'session');
       const provider = new ProviderSession(core, 'session', 'generation', observe, mailbox, 'https://example.test/reporting');
       const native = new AcpAgent({ readable: a.readable, writable: b.writable }, provider);
@@ -211,6 +217,7 @@ describe('public provider wiring', () => {
         };
         await provider.handle(answer);
         await foreground;
+        expect(await Promise.race([native.closed.then(() => false), Bun.sleep(10).then(() => true)])).toBe(true);
         await provider.handle(answer);
         expect(answers).toEqual([
           { action: 'accept', content: { title: 'Result', targets: ['linux', 'darwin'] } },
@@ -274,6 +281,7 @@ describe('public provider wiring', () => {
           new AbortController().signal
         );
         const question = await core.opened.promise;
+        await Bun.sleep(0); // The delivered receipt has entered the native waiting state.
         await provider.handle({
           method: 'session.cancel',
           params: {
@@ -286,6 +294,8 @@ describe('public provider wiring', () => {
         expect(await pendingPermission).toEqual({ outcome: { outcome: 'cancelled' } });
         await foreground;
         expect(cancelCalls).toBe(1);
+        expect(core.cancelled).toHaveLength(1);
+        expect(core.cancelled[0]?.request_id).toBe(question.request_id);
         expect(core.acknowledgements.find((item) => item.event_id === 'cancel')?.state).toBe('accepted');
       } finally {
         await provider.stop();
@@ -469,7 +479,7 @@ describe('public provider wiring', () => {
       };
       try {
         await mailbox.bind('native');
-        await expect(provider.handle(event)).rejects.toBeDefined();
+        await provider.handle(event);
         await provider.handle(event);
         expect(prompts).toBe(1);
         expect(core.reports).toHaveLength(1);

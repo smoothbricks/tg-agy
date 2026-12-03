@@ -1,3 +1,5 @@
+import { open, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { FeedbackMailbox, feedbackHook } from './feedback.js';
 import type { PolicyFeedback } from './protocol.js';
@@ -17,6 +19,26 @@ function feedback(eventId: string): PolicyFeedback {
   };
 }
 describe('native feedback context', () => {
+  test('staging respects the same lock as the native invocation claim', async () => {
+    const mailbox = await FeedbackMailbox.create('generation', 'session');
+    try {
+      await mailbox.bind('native');
+      await mailbox.stage(feedback('e1'));
+      const lock = await open(join(mailbox.directory, 'claim.lock'), 'wx', 0o600);
+      try {
+        expect(await mailbox.stage(feedback('e2'))).toBeUndefined();
+        expect(JSON.parse(await readFile(join(mailbox.directory, 'pending.json'), 'utf8')).eventId).toBe('e1');
+      } finally {
+        await lock.close();
+        await rm(join(mailbox.directory, 'claim.lock'));
+      }
+      const env = { TG_AGY_OWNED: '1', TG_SESSION: 'session', TG_AGY_GENERATION: 'generation', TG_AGY_FEEDBACK_DIR: mailbox.directory };
+      await feedbackHook(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'native', invocationNum: 7 }), env);
+      expect(await mailbox.stage(feedback('e2'))).toBeUndefined();
+      await feedbackHook(JSON.stringify({ hookEventName: 'PostInvocation', conversationId: 'native', invocationNum: 7 }), env);
+      expect(await mailbox.receipt()).toBe('e1');
+    } finally { await mailbox.close(); }
+  });
   test('injects once into the exact native invocation, without launching a model run', async () => {
     const mailbox = await FeedbackMailbox.create('generation', 'session');
     try {
