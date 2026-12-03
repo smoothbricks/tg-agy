@@ -11,6 +11,9 @@ export class ReceiptTracker {
     this.pending.set(pending.eventId, { ...pending, sent: false });
     return true;
   }
+  has(eventId: string): boolean {
+    return this.pending.has(eventId);
+  }
   sent(nativeId: JsonRpcId): string[] {
     const changed: string[] = [];
     for (const item of this.pending.values()) {

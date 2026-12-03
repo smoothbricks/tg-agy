@@ -38,6 +38,7 @@ type PendingQuestion = {
   cleanup(): void;
 };
 type Turn = { requestId: string; completion: Promise<PromptResponse>; text: TextState };
+const EVENT_LIMIT = 256;
 export type Observe = <T>(name: string, operation: () => Promise<T>) => Promise<T>;
 class AcknowledgementPending extends Error {
   constructor(readonly eventId: string, readonly original: unknown) {
@@ -50,7 +51,10 @@ export class ProviderSession implements AgentCallbacks {
   private active?: Turn;
   private readonly questions = new Map<string, PendingQuestion>();
   private readonly receipts = new ReceiptTracker();
+  private readonly admittedEvents = new Set<string>();
   private readonly acknowledged = new Map<string, EventAck>();
+  private acknowledgementRecovery?: Promise<void>;
+  private admissionWarning = false;
   private readonly deliveredAcknowledgements = new Map<string, EventAck>();
   private readonly ackWork = new Map<string, Promise<void>>();
   private readonly answeredOrigins = new Map<string, string>();
@@ -106,13 +110,48 @@ export class ProviderSession implements AgentCallbacks {
     );
     return work;
   }
-  private pruneAcknowledgements(): void {
+  private pruneAcknowledgements(retain = EVENT_LIMIT): void {
     for (const [id, outcome] of this.acknowledged) {
-      if (this.acknowledged.size <= 256) break;
-      if (this.deliveredAcknowledgements.get(id) !== outcome) continue;
+      if (this.admittedEvents.size <= retain) break;
+      if (outcome.state === 'submitted' || this.deliveredAcknowledgements.get(id) !== outcome) continue;
       this.acknowledged.delete(id);
       this.deliveredAcknowledgements.delete(id);
+      this.admittedEvents.delete(id);
     }
+  }
+  private recoverAcknowledgement(): Promise<void> {
+    if (this.acknowledgementRecovery) return this.acknowledgementRecovery;
+    const outcome = [...this.acknowledged.values()].find((ack) =>
+      this.deliveredAcknowledgements.get(ack.event_id) !== ack
+    );
+    if (!outcome) return Promise.resolve();
+    // Reconcile one saved outcome, never repeat its native operation. A shared
+    // promise keeps a burst of pending notifications from amplifying ACK retries.
+    const work = (this.ackWork.get(outcome.event_id) ??
+      this.ack(outcome.event_id, outcome.state, outcome.reason))
+      .catch((error) => this.warnAcknowledgement(error));
+    this.acknowledgementRecovery = work;
+    const clear = () => {
+      if (this.acknowledgementRecovery === work) this.acknowledgementRecovery = undefined;
+    };
+    void work.then(clear, clear);
+    return work;
+  }
+  private async admitEvent(eventId: string): Promise<boolean> {
+    if (this.admittedEvents.has(eventId)) return true;
+    this.pruneAcknowledgements(EVENT_LIMIT - 1);
+    if (this.admittedEvents.size >= EVENT_LIMIT) {
+      await this.recoverAcknowledgement();
+      this.pruneAcknowledgements(EVENT_LIMIT - 1);
+    }
+    if (this.admittedEvents.size >= EVENT_LIMIT) {
+      if (!this.admissionWarning) this.warn('Core acknowledgement backlog is full; new events remain pending in tg-cli. See ' + this.skillUrl);
+      this.admissionWarning = true;
+      return false;
+    }
+    this.admissionWarning = false;
+    this.admittedEvents.add(eventId);
+    return true;
   }
   private async sendAck(ack: EventAck): Promise<void> {
     try {
@@ -141,6 +180,10 @@ export class ProviderSession implements AgentCallbacks {
       await this.sendAck(previous);
       return;
     }
+    // A native response may be queued in its writer before responseSent records
+    // submitted. Redelivery during that gap must not replace its outcome.
+    if (this.receipts.has(event.params.event_id)) return;
+    if (!await this.admitEvent(event.params.event_id)) return;
     if (this.stopped) {
       await this.ack(event.params.event_id, 'rejected', 'provider_stopped');
       return;

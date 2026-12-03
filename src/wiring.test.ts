@@ -105,6 +105,67 @@ function completedAgent(provider: ProviderSession, onPrompt: () => void = () => 
   };
 }
 describe('public provider wiring', () => {
+  test('a replay while the native answer write is held does not reject or duplicate it', async () => {
+    await withOwnerTrace(async (observe) => {
+      const a = new TransformStream<AnyMessage, AnyMessage>();
+      const b = new TransformStream<AnyMessage, AnyMessage>();
+      const writer = b.writable.getWriter();
+      const blocked = deferred<void>(), release = deferred<void>();
+      const gated = new WritableStream<AnyMessage>({
+        async write(message) {
+          if ('id' in message && ('result' in message || 'error' in message)) {
+            blocked.resolve();
+            await release.promise;
+          }
+          await writer.write(message);
+        },
+        close: () => writer.close(), abort: (reason) => writer.abort(reason),
+      });
+      const server = agent({ name: 'fixture-delayed-writer' });
+      const answers: unknown[] = [];
+      server.onRequest(methods.agent.initialize, () => ({ protocolVersion: 1, agentCapabilities: {} }));
+      server.onRequest(methods.agent.session.new, () => ({ sessionId: 'native' }));
+      server.onRequest(methods.agent.session.prompt, async (context) => {
+        answers.push(await context.client.request(methods.client.session.requestPermission, {
+          sessionId: 'native', toolCall: { toolCallId: 'tool', title: 'Write fixture' },
+          options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }],
+        }));
+        return { stopReason: 'end_turn' };
+      });
+      const connection = server.connect({ readable: b.readable, writable: a.writable });
+      const core = new RecordingCore();
+      const mailbox = await FeedbackMailbox.create('generation', 'session');
+      const provider = new ProviderSession(core, 'session', 'generation', observe, mailbox, 'https://example.test/reporting');
+      const native = new AcpAgent({ readable: a.readable, writable: gated }, provider);
+      provider.attach(native);
+      let foreground: Promise<void> | undefined;
+      try {
+        await native.initialize('/workspace/project');
+        await mailbox.bind(native.sessionId);
+        foreground = provider.handle({ method: 'session.prompt', params: {
+          event_id: 'prompt', session_key: 'session', generation: 'generation', request_id: 'turn', text: 'Task',
+        } });
+        const question = await core.opened.promise;
+        const answer = { method: 'question.answer' as const, params: {
+          event_id: 'answer', session_key: 'session', generation: 'generation', request_id: question.request_id, option_id: 'p0',
+        } };
+        await provider.handle(answer);
+        await blocked.promise;
+        await provider.handle(answer);
+        expect(core.acknowledgements.filter((ack) => ack.event_id === 'answer')).toHaveLength(0);
+        release.resolve();
+        await foreground;
+        expect(answers).toEqual([{ outcome: { outcome: 'selected', optionId: 'yes' } }]);
+        expect(core.acknowledgements.filter((ack) => ack.event_id === 'answer').map((ack) => ack.state)).toEqual(['submitted', 'uncertain']);
+      } finally {
+        release.resolve();
+        await provider.stop();
+        connection.close();
+        await foreground?.catch(() => undefined);
+        await mailbox.close();
+      }
+    });
+  });
   test('uncorrelatable native requests do not create a Telegram question', async () => {
     await withOwnerTrace(async (observe) => {
       let questions = 0;

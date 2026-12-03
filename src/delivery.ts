@@ -49,9 +49,11 @@ export function transportDiagnostic(
   error: unknown,
   skillUrl: string
 ): string {
+  const next = operation.endsWith('acknowledgement')
+    ? ' The saved native outcome awaits core confirmation; only its acknowledgement may be retried. The native action is not replayed.'
+    : ' No provider retry was started. Inspect the core receipt before explicit recovery.';
   return printable(
     operation + ' ' + intentId + ': the core outcome is unconfirmed (' + reason(error) +
-    '). No provider retry was started. Inspect the core receipt before explicit recovery.' +
-    ' Reporting skill: ' + skillUrl
+    ').' + next + ' Reporting skill: ' + skillUrl
   );
 }

@@ -43,6 +43,35 @@ function feedback(id: string): PolicyFeedback {
     suggested_policy: { progress_interval_seconds: 120, allowed_kinds: ['report', 'problem'] }, requires_user_confirmation: true };
 }
 describe('owned session lifecycle', () => {
+  test('unconfirmed outcomes bound new work and recover without repeating native prompts', async () => {
+    const f = await fixture();
+    let calls = 0, loseAck = true;
+    const priorAck = f.core.ack;
+    f.core.ack = async (input) => {
+      await priorAck(input);
+      if (loseAck) throw new Error('fixture core applied ACK but reply was lost');
+    };
+    f.provider.attach({ sessionId: 'native', closed: Promise.resolve(),
+      prompt: async () => { calls++; return { stopReason: 'end_turn' }; },
+      cancel: async () => undefined, close: async () => undefined });
+    try {
+      for (let i = 0; i < 256; i++) await f.provider.handle(prompt('original-' + i));
+      expect(calls).toBe(256);
+      await Promise.all(Array.from({ length: 8 }, (_, i) => f.provider.handle(prompt('overflow-' + i))));
+      expect(calls).toBe(256);
+      expect(new Set(f.acks.map((ack) => ack.event_id)).size).toBe(256);
+      expect(f.acks.some((ack) => ack.event_id.startsWith('overflow-'))).toBe(false);
+      await f.provider.handle(prompt('original-0'));
+      expect(calls).toBe(256);
+      expect(f.warnings.some((warning) => warning.includes('acknowledgement backlog'))).toBe(true);
+      loseAck = false;
+      await f.provider.handle(prompt('overflow-0'));
+      expect(calls).toBe(257);
+      await f.provider.handle(prompt('original-1'));
+      expect(calls).toBe(257);
+      expect(f.acks.filter((ack) => ack.event_id === 'original-1').at(-1)?.state).toBe('accepted');
+    } finally { await f.close(); }
+  });
   test('foreground remains owned until prior answer cleanup finishes', async () => {
     const f = await fixture();
     const first = deferred<PromptResponse>(), second = deferred<PromptResponse>();
