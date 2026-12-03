@@ -1,0 +1,66 @@
+{
+  "name": "@smoothbricks/tg-agy",
+  "version": "0.1.0-next.0",
+  "description": "Consent-based Antigravity ACP provider for the tg-cli extension core",
+  "type": "module",
+  "sideEffects": false,
+  "bin": {
+    "tg-agy": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "plugin",
+    "schemas",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "sync-protocol": "node scripts/sync-protocol.mjs",
+    "build": "npm run sync-protocol && tsc -p tsconfig.build.json",
+    "typecheck": "npm run sync-protocol && tsc -p tsconfig.test.json",
+    "test": "bun test src --timeout=30000",
+    "pack:check": "node scripts/package-smoke.mjs",
+    "prepack": "npm run build",
+    "audit": "npm audit --audit-level=high"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "re2-wasm": "^1.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "json-schema-to-typescript": "^15.0.4",
+    "typescript": "6.0.3",
+    "@types/bun": "1.4.4"
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/tg-agy.git"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "homepage": "https://github.com/smoothbricks/tg-agy#readme",
+  "bugs": {
+    "url": "https://github.com/smoothbricks/tg-agy/issues"
+  }
+}
